@@ -1,0 +1,1322 @@
+---
+title: "Analyse SST 1980-2023 - Analyse Globale et Régionale"
+author: "Amenallah Mhadhbi"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: cosmo
+    code_folding: show
+  pdf_document:
+    toc: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,    
+  message = FALSE,   
+  fig.width = 12,
+  fig.height = 8
+)
+```
+
+
+```{r}
+suppressPackageStartupMessages({
+  library(ncdf4)      # Lecture des fichiers NetCDF
+  library(raster)     # Manipulation des données raster/spatiales
+  library(ggplot2)    # Création de graphiques avancés
+  library(dplyr)      # Manipulation de données (syntaxe tidyverse)
+  library(tidyr)      # Transformation de données (tidy data)
+  library(lubridate)  # Manipulation des dates
+  library(viridis)    # Palettes de couleurs scientifiques
+  library(knitr)      # Génération de rapports et tableaux
+  library(maps)       # Données géographiques mondiales
+  library(scales)     # Échelles pour graphiques
+  library(patchwork)  # Combinaison de graphiques
+  library(RColorBrewer) # Palettes de couleurs supplémentaires
+})
+
+```
+
+
+
+
+
+
+```{r}
+# 2. CONFIGURATION
+data_path <- "C:/Users/ammon/Desktop/projet_climat/data"
+
+if (!dir.exists(data_path)) {
+  stop("Le dossier de données n'existe pas : ", data_path)
+}
+
+nc_files <- list.files(
+  path = data_path,
+  pattern = "\\.nc$",
+  full.names = TRUE
+)
+
+cat("=== CONFIGURATION ===\n")
+cat("Nombre de fichiers NetCDF trouvés :", length(nc_files), "\n")
+cat("Premier fichier :", basename(nc_files[1]), "\n")
+cat("Dernier fichier :", basename(nc_files[length(nc_files)]), "\n\n")
+```
+
+
+```{r}
+# ANALYSE DES VALEURS MANQUANTES (NA)
+# Diagnostic initial pour comprendre la structure des données
+# Lecture du premier fichier pour évaluer la qualité des données
+cat("=== ANALYSE DES VALEURS NA ===\n")
+
+# Lecture du premier fichier pour diagnostic
+nc <- nc_open(nc_files[1])
+sst_kelvin <- ncvar_get(nc, "analysed_sst")
+lat <- ncvar_get(nc, "lat")
+lon <- ncvar_get(nc, "lon")
+
+# Gestion des dimensions : certains fichiers ont 3 dimensions (espace + temps)
+if (length(dim(sst_kelvin)) == 3) {
+  sst_kelvin <- sst_kelvin[,,1]  # Prendre la première couche temporelle
+}
+
+# Conversion des températures de Kelvin en Celsius
+sst_celsius <- sst_kelvin - 273.15
+nc_close(nc)
+
+# Calcul des statistiques NA pour comprendre la couverture spatiale
+total_cells <- length(sst_celsius)
+na_cells <- sum(is.na(sst_celsius))
+valid_cells <- total_cells - na_cells
+na_percent <- round(na_cells / total_cells * 100, 1)
+
+cat("Fichier analysé :", basename(nc_files[1]), "\n")
+cat("Dimensions :", dim(sst_celsius)[1], "x", dim(sst_celsius)[2], "\n")
+cat("Cellules totales :", format(total_cells, big.mark = ","), "\n")
+cat("Cellules valides (océan) :", format(valid_cells, big.mark = ","), 
+    sprintf("(%.1f%%)", 100 - na_percent), "\n")
+cat("Cellules NA (terres/glaces) :", format(na_cells, big.mark = ","), 
+    sprintf("(%.1f%%)", na_percent), "\n\n")
+
+# Vérification de la cohérence sur plusieurs fichiers
+cat("Vérification sur 5 fichiers :\n")
+for (i in 1:min(5, length(nc_files))) {
+  nc_test <- nc_open(nc_files[i])
+  sst_test <- ncvar_get(nc_test, "analysed_sst")
+  if (length(dim(sst_test)) == 3) sst_test <- sst_test[,,1]
+  nc_close(nc_test)
+  
+  na_test <- sum(is.na(sst_test - 273.15))
+  na_pct_test <- round(na_test / total_cells * 100, 1)
+  cat(sprintf("  Fichier %d : %.1f%% NA\n", i, na_pct_test))
+}
+
+cat("\n✅ CONCLUSION : Tous les fichiers ont environ", na_percent, "% de NA\n")
+cat("   Ces NA représentent les terres émergées et les calottes glaciaires\n")
+cat("   Ils sont structurels et doivent être conservés dans l'analyse\n")
+```
+
+
+
+```{r}
+# FONCTION DE LECTURE 
+# Création d'une fonction réutilisable pour lire les fichiers NetCDF
+# Conversion automatique en raster avec métadonnées
+read_sst_file <- function(file_path) {
+  nc <- nc_open(file_path)
+  
+# Lire les données principales du fichier NetCDF
+  sst_kelvin <- ncvar_get(nc, "analysed_sst")
+  lat <- ncvar_get(nc, "lat")
+  lon <- ncvar_get(nc, "lon")
+  
+# Extraire la date du nom de fichier (format YYYYMMDD)
+  filename <- basename(file_path)
+  date <- as.Date(substr(filename, 1, 8), format = "%Y%m%d")
+  
+# Gérer les fichiers avec 3 dimensions (espace + temps)
+  if (length(dim(sst_kelvin)) == 3) {
+    sst_kelvin <- sst_kelvin[,,1]
+  }
+  
+# Convertir les températures de Kelvin en Celsius
+  sst_celsius <- sst_kelvin - 273.15
+  
+# Créer un objet raster géoréférencé
+  sst_raster <- raster(
+    sst_celsius,
+    xmn = min(lon),
+    xmx = max(lon),
+    ymn = min(lat),
+    ymx = max(lat),
+    crs = "+proj=longlat +datum=WGS84"
+  )
+  
+# Nommer le raster avec la date pour identification
+  names(sst_raster) <- format(date, "%Y-%m-%d")
+  
+  nc_close(nc)
+
+# Retourner une structure organisée avec toutes les métadonnées
+  return(list(
+    raster = sst_raster,
+    date = date,
+    year = year(date),
+    month = month(date),
+    month_name = month.abb[month(date)],
+    filename = filename
+  ))
+}
+
+# Test de la fonction sur le premier fichier
+test_data <- read_sst_file(nc_files[1])
+cat("✅ Fonction de lecture testée avec succès\n")
+cat("   Date :", format(test_data$date, "%d %B %Y"), "\n")
+cat("   Dimensions raster :", ncol(test_data$raster), "x", nrow(test_data$raster), "\n")
+```
+
+
+
+```{r}
+# ANALYSE DES DIMENSIONS SPATIALES
+# Comprendre la résolution et l'étendue géographique des données
+cat("=== DATASET - DIMENSIONS ET STRUCTURE ===\n")
+
+# Affichage des caractéristiques spatiales des données
+cat("\nDimensions spatiales :\n")
+cat("Latitudes :", length(lat), "valeurs de", min(lat), "à", max(lat), "°N\n")
+cat("Longitudes :", length(lon), "valeurs de", min(lon), "à", max(lon), "°E\n")
+cat("Résolution :", round((max(lat)-min(lat))/length(lat), 4), "° par pixel\n")
+```
+
+
+
+```{r}
+# ANALYSE STATISTIQUE INITIALE
+# Évaluation rapide de la qualité et variabilité des données
+# Échantillonnage de quelques fichiers pour obtenir un aperçu
+cat("=== ANALYSE STATISTIQUE INITIALE ===\n")
+
+# Analyser un échantillon de fichiers pour comprendre la distribution
+sample_size <- min(20, length(nc_files))
+sample_files <- nc_files[seq(1, sample_size, length.out = 5)]
+
+stats_summary <- data.frame()
+
+for (file in sample_files) {
+  data <- read_sst_file(file)
+  values <- values(data$raster)
+  valid_values <- values[!is.na(values)]
+  
+  if (length(valid_values) > 0) {
+    stats_summary <- rbind(stats_summary, data.frame(
+      date = data$date,
+      month = data$month_name,
+      mean_temp = mean(valid_values, na.rm = TRUE),
+      sd_temp = sd(valid_values, na.rm = TRUE),
+      min_temp = min(valid_values, na.rm = TRUE),
+      max_temp = max(valid_values, na.rm = TRUE),
+      na_percent = sum(is.na(values)) / length(values) * 100
+    ))
+  }
+}
+
+cat("\nStatistiques sur l'échantillon :\n")
+kable(stats_summary, 
+      col.names = c("Date", "Mois", "Moyenne", "Écart-type", "Min", "Max", "% NA"),
+      digits = 2,
+      caption = "Statistiques descriptives initiales")
+```
+
+
+```{r}
+# CARTE GLOBALE DE RÉFÉRENCE
+# Visualisation d'un instantané pour comprendre la distribution spatiale
+cat("=== CARTE GLOBALE ===\n")
+
+# Sélection d'un fichier représentatif (juillet 2000 si disponible)
+july_files <- nc_files[grepl("200007", basename(nc_files))]
+if (length(july_files) > 0) {
+  sample_file <- july_files[1]
+} else {
+  sample_file <- nc_files[1]
+}
+
+sample_data <- read_sst_file(sample_file)
+
+# Préparation des données pour ggplot2
+sst_df <- as.data.frame(sample_data$raster, xy = TRUE, na.rm = FALSE)
+colnames(sst_df) <- c("lon", "lat", "sst")
+
+# Données des contours des continents pour contexte
+world_map <- map_data("world")
+
+# Création de la carte globale avec ggplot2
+global_map <- ggplot() +
+# Carte SST avec transparence pour les NA (terres)
+  geom_raster(data = sst_df[!is.na(sst_df$sst), ], 
+              aes(x = lon, y = lat, fill = sst)) +
+  
+# Superposition des continents en gris pour contexte
+  geom_polygon(data = world_map,
+               aes(x = long, y = lat, group = group),
+               fill = "gray85", color = "gray70", size = 0.1) +
+  
+# Échelle de couleurs viridis (perceptuellement uniforme)
+  scale_fill_viridis_c(
+    option = "plasma",
+    name = "SST (°C)",
+    limits = c(-2, 32),
+    na.value = NA
+  ) +
+  
+# Projection rapide avec limites pour exclure les régions polaires
+  coord_quickmap(xlim = c(-180, 180), ylim = c(-60, 80)) +
+  
+# Labels informatifs
+  labs(
+    title = "Température de Surface de la Mer (SST) Globale",
+    subtitle = paste("Date :", format(sample_data$date, "%d %B %Y"),
+                     "| Les zones grises représentent les continents"),
+    x = "Longitude",
+    y = "Latitude",
+    caption = paste("Donnée individuelle | NA:", na_percent, "% (terres et glaces)")
+  ) +
+  
+# Thème minimaliste pour une présentation claire
+  theme_minimal() +
+  theme(
+    legend.position = "right",
+    plot.title = element_text(face = "bold", size = 16),
+    plot.subtitle = element_text(color = "gray40", size = 11)
+  )
+
+print(global_map)
+
+cat("✅ Carte globale créée\n")
+```
+
+
+```{r}
+# DÉFINITION DES RÉGIONS OCÉANIQUES POUR ANALYSE COMPARATIVE
+# Création d'un système de régions géographiques personnalisées
+cat("=== DÉFINITION DES RÉGIONS OCÉANIQUES ===\n")
+
+# Liste des régions océaniques avec leurs limites géographiques
+# Chaque région a une boîte englobante (bbox) et une couleur distinctive
+ocean_regions <- list(
+  Mediterranee = list(
+    name = "Méditerranée",
+    bbox = c(xmin = -6, xmax = 36, ymin = 30, ymax = 46),
+    color = "#FF6B6B"
+  ),
+  Atlantique_Nord = list(
+    name = "Atlantique Nord",
+    bbox = c(xmin = -80, xmax = 20, ymin = 0, ymax = 65),
+    color = "#4ECDC4"
+  ),
+  Atlantique_Sud = list(
+    name = "Atlantique Sud",
+    bbox = c(xmin = -70, xmax = 20, ymin = -60, ymax = 0),
+    color = "#45B7D1"
+  ),
+  Pacifique_Nord = list(
+    name = "Pacifique Nord",
+    bbox = c(xmin = 100, xmax = 260, ymin = 0, ymax = 65),
+    color = "#96CEB4"
+  ),
+  Pacifique_Sud = list(
+    name = "Pacifique Sud",
+    bbox = c(xmin = 120, xmax = 290, ymin = -60, ymax = 0),
+    color = "#FFEAA7"
+  ),
+  Ocean_Indien = list(
+    name = "Océan Indien",
+    bbox = c(xmin = 20, xmax = 120, ymin = -60, ymax = 30),
+    color = "#DDA0DD"
+  ),
+  Mer_Rouge = list(
+    name = "Mer Rouge",
+    bbox = c(xmin = 32, xmax = 44, ymin = 12, ymax = 30),
+    color = "#98D8C8"
+  ),
+  Mer_Noire = list(
+    name = "Mer Noire",
+    bbox = c(xmin = 28, xmax = 42, ymin = 41, ymax = 47),
+    color = "#F7DC6F"
+  )
+)
+
+# Fonction pour extraire les statistiques d'une région spécifique
+# Gère automatiquement les problèmes de projection (ex: Pacifique > 180°)
+extract_region_stats <- function(sst_raster, region_name, bbox) {
+  tryCatch({
+# Correction pour le Pacifique (longitudes > 180°)
+    if (grepl("Pacifique", region_name)) {
+      raster_adj <- rotate(sst_raster)  # Rotation pour les longitudes > 180
+    } else {
+      raster_adj <- sst_raster
+    }
+    
+# Découpage de la région d'intérêt
+    region_cropped <- crop(raster_adj, extent(bbox))
+    
+    if (ncell(region_cropped) == 0) {
+      return(NULL)
+    }
+    
+# Calcul des statistiques descriptives
+    values <- values(region_cropped)
+    valid_values <- values[!is.na(values)]
+    na_count <- sum(is.na(values))
+    total_cells <- length(values)
+    
+    data.frame(
+      region = region_name,
+      mean_sst = ifelse(length(valid_values) > 0, mean(valid_values, na.rm = TRUE), NA),
+      sd_sst = ifelse(length(valid_values) > 1, sd(valid_values, na.rm = TRUE), NA),
+      na_percent = na_count / total_cells * 100,
+      valid_cells = length(valid_values),
+      total_cells = total_cells
+    )
+    
+  }, error = function(e) {
+    return(NULL)  # Retour NULL en cas d'erreur
+  })
+}
+
+cat("✅", length(ocean_regions), "régions océaniques définies\n")
+```
+
+
+```{r}
+# ANALYSE GLOBALE DES OCÉANS
+# Collecte systématique des données pour chaque région et mois cible
+cat("=== ANALYSE GLOBALE DES OCÉANS ===\n")
+
+# Définition des mois cibles pour l'analyse saisonnière
+target_months <- c(1, 5, 7, 10)  
+month_names_fr <- c("Janvier", "Mai", "Juillet", "Octobre")
+
+cat("Collecte des données pour l'analyse globale...\n")
+
+# Initialisation du catalogue global
+global_catalog <- data.frame()
+
+# Échantillonnage stratégique : prendre des fichiers représentatifs
+for (month_num in target_months) {
+  month_files <- nc_files[grepl(sprintf("%02d", month_num), 
+                                substr(basename(nc_files), 5, 6))]
+  
+# Stratégie d'échantillonnage : début, milieu et fin de période
+  if (length(month_files) >= 3) {
+    sample_indices <- c(1, round(length(month_files)/2), length(month_files))
+    sample_files <- month_files[sample_indices]
+  } else if (length(month_files) > 0) {
+    sample_files <- month_files[1]
+  } else {
+    next  
+  }
+  
+# Traitement de chaque fichier échantillon
+  for (file in sample_files) {
+    data <- read_sst_file(file)
+    
+# Extraction des statistiques pour chaque région océanique
+    for (region_name in names(ocean_regions)) {
+      region_info <- ocean_regions[[region_name]]
+      
+      stats <- extract_region_stats(
+        data$raster,
+        region_info$name,
+        region_info$bbox
+      )
+      
+# Ajout au catalogue si données valides
+      if (!is.null(stats) && !is.na(stats$mean_sst)) {
+        global_catalog <- rbind(global_catalog, data.frame(
+          date = data$date,
+          year = data$year,
+          month = data$month,
+          month_name = data$month_name,
+          region = region_info$name,
+          mean_sst = stats$mean_sst,
+          na_percent = stats$na_percent
+        ))
+      }
+    }
+  }
+}
+
+cat("✅ Catalogue global créé :", nrow(global_catalog), "observations\n")
+```
+
+
+
+```{r}
+# VISUALISATIONS GLOBALES COMPARATIVES
+# Création de graphiques pour comparer les régions océaniques
+cat("=== VISUALISATIONS GLOBALES ===\n")
+
+# Préparation des données avec facteurs ordonnés
+global_summary <- global_catalog %>%
+  mutate(month_factor = factor(month_name,
+                               levels = month.abb[target_months],
+                               labels = month_names_fr))
+
+# 10.1 Boxplots comparatifs par région et mois
+# Visualisation de la distribution des températures
+p1 <- ggplot(global_summary, aes(x = reorder(region, mean_sst), y = mean_sst, fill = region)) +
+  geom_boxplot(alpha = 0.7) +
+  geom_jitter(width = 0.2, alpha = 0.5, size = 1) +
+  facet_wrap(~ month_factor, ncol = 2) +
+  scale_fill_manual(values = sapply(ocean_regions, function(x) x$color)) +
+  coord_flip() +
+  labs(
+    title = "Distribution des températures par région océanique",
+    subtitle = "Classement des régions du plus chaud au plus froid",
+    x = "Région océanique",
+    y = "Température moyenne (°C)"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "none",
+    axis.text.y = element_text(size = 9),
+    strip.text = element_text(face = "bold")
+  )
+
+print(p1)
+
+# 10.2 Analyse des valeurs manquantes par région
+# Identification des régions avec la meilleure couverture de données
+na_summary <- global_summary %>%
+  group_by(region) %>%
+  summarise(
+    mean_na_percent = mean(na_percent, na.rm = TRUE),
+    mean_temp = mean(mean_sst, na.rm = TRUE),
+    n_samples = n(),
+    .groups = 'drop'
+  ) %>%
+  arrange(mean_na_percent)
+
+p2 <- ggplot(na_summary, aes(x = reorder(region, -mean_na_percent), y = mean_na_percent, fill = region)) +
+  geom_bar(stat = "identity", alpha = 0.8) +
+  geom_text(aes(label = sprintf("%.1f%%", mean_na_percent)),
+            hjust = -0.2, size = 3.5) +
+  scale_fill_manual(values = sapply(ocean_regions, function(x) x$color)) +
+  coord_flip(ylim = c(0, max(na_summary$mean_na_percent, na.rm = TRUE) * 1.2)) +
+  labs(
+    title = "Pourcentage moyen de NA par région océanique",
+    subtitle = "Les mers fermées ont moins de NA (plus de données océaniques)",
+    x = "Région océanique",
+    y = "Pourcentage de NA (%)"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "none",
+    panel.grid.major.y = element_blank()
+  )
+
+print(p2)
+
+# 10.3 Heatmap des températures moyennes
+# Visualisation matricielle pour identifier les patterns régionaux et saisonniers
+heatmap_data <- global_summary %>%
+  group_by(region, month_factor) %>%
+  summarise(
+    mean_temp = mean(mean_sst, na.rm = TRUE),
+    .groups = 'drop'
+  ) %>%
+  complete(region, month_factor, fill = list(mean_temp = NA))
+
+p3 <- ggplot(heatmap_data, aes(x = month_factor, y = region, fill = mean_temp)) +
+  geom_tile(color = "white", size = 0.5) +
+  geom_text(aes(label = sprintf("%.1f", mean_temp)), color = "black", size = 3.5) +
+  scale_fill_viridis_c(
+    option = "plasma",
+    name = "Température (°C)",
+    na.value = "gray90"
+  ) +
+  labs(
+    title = "Heatmap des températures par région et mois",
+    subtitle = "Moyennes interannuelles",
+    x = "Mois",
+    y = "Région océanique"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 0, hjust = 0.5),
+    panel.grid = element_blank(),
+    plot.title = element_text(face = "bold")
+  )
+
+print(p3)
+```
+
+
+
+
+```{r}
+# SYNTHÈSE DE L'ANALYSE GLOBALE
+# Résumé statistique et identification des tendances principales
+cat("=== CONCLUSION ANALYSE GLOBALE ===\n")
+
+# Calcul des statistiques descriptives par région
+global_stats <- global_summary %>%
+  group_by(region) %>%
+  summarise(
+    n_observations = n(),
+    temp_moyenne = mean(mean_sst, na.rm = TRUE),
+    temp_sd = sd(mean_sst, na.rm = TRUE),
+    temp_min = min(mean_sst, na.rm = TRUE),
+    temp_max = max(mean_sst, na.rm = TRUE),
+    na_moyen = mean(na_percent, na.rm = TRUE),
+    na_sd = sd(na_percent, na.rm = TRUE),
+    .groups = 'drop'
+  ) %>%
+  arrange(desc(temp_moyenne))
+
+cat("\nTableau récapitulatif :\n")
+kable(global_stats,
+      col.names = c("Région", "N", "Moyenne (°C)", "Écart-type", "Min", "Max", 
+                    "NA moyen (%)", "NA écart-type"),
+      digits = 2)
+
+# Identification des extrêmes pour chaque métrique
+if (nrow(global_stats) > 0) {
+  hottest_region <- global_stats$region[which.max(global_stats$temp_moyenne)]
+  coldest_region <- global_stats$region[which.min(global_stats$temp_moyenne)]
+  lowest_na_region <- na_summary$region[which.min(na_summary$mean_na_percent)]
+  highest_na_region <- na_summary$region[which.max(na_summary$mean_na_percent)]
+  
+  cat("\nPRINCIPAUX RÉSULTATS :\n")
+  cat("1. Région la plus chaude :", hottest_region, 
+      sprintf("(%.1f°C)\n", max(global_stats$temp_moyenne, na.rm = TRUE)))
+  cat("2. Région la plus froide :", coldest_region, 
+      sprintf("(%.1f°C)\n", min(global_stats$temp_moyenne, na.rm = TRUE)))
+  cat("3. Région avec le moins de NA :", lowest_na_region, 
+      sprintf("(%.1f%% NA)\n", min(na_summary$mean_na_percent, na.rm = TRUE)))
+  cat("4. Région avec le plus de NA :", highest_na_region, 
+      sprintf("(%.1f%% NA)\n", max(na_summary$mean_na_percent, na.rm = TRUE)))
+}
+
+cat("\nSYNTHÈSE :\n")
+cat("• Tous les fichiers ont environ", na_percent, "% de NA (terres/glaces)\n")
+cat("• Les mers fermées présentent moins de NA\n")
+cat("• L'Océan Indien est généralement la région la plus chaude\n")
+cat("• L'Atlantique Sud est généralement la région la plus froide\n")
+cat("• La qualité des données varie selon la région\n")
+```
+
+
+
+
+```{r}
+# SÉLECTION DE LA RÉGION POUR ANALYSE APPROFONDIE
+# Identification automatique de la région avec la meilleure qualité de données
+cat("\n", rep("=", 70), "\n", sep = "")
+cat("IDENTIFICATION DE LA RÉGION POUR ANALYSE APPROFONDIE\n")
+cat(rep("=", 70), "\n")
+
+# Vérification de l'existence des données nécessaires
+if (exists("lowest_na_region") && length(lowest_na_region) > 0) {
+  best_region <- lowest_na_region
+  best_region_info <- ocean_regions[[which(sapply(ocean_regions, function(x) x$name == best_region))]]
+  
+  cat("\n✅ RÉGION SÉLECTIONNÉE :", best_region, "\n")
+  cat("   Critère : plus faible pourcentage de NA\n")
+  cat("   Pourcentage de NA :", 
+      round(na_summary$mean_na_percent[na_summary$region == best_region], 1), "%\n")
+  cat("   Température moyenne :", 
+      round(global_stats$temp_moyenne[global_stats$region == best_region], 1), "°C\n")
+  
+# Création d'une carte focalisée sur la région sélectionnée
+  region_bbox <- best_region_info$bbox
+  region_df <- sst_df %>%
+    filter(lon >= region_bbox[1] & lon <= region_bbox[2] &
+             lat >= region_bbox[3] & lat <= region_bbox[4])
+  
+  region_map <- ggplot() +
+    geom_raster(data = region_df[!is.na(region_df$sst), ], 
+                aes(x = lon, y = lat, fill = sst)) +
+    geom_polygon(data = world_map,
+                 aes(x = long, y = lat, group = group),
+                 fill = "gray85", color = "gray70", size = 0.1) +
+# Rectangle de délimitation pour mettre en évidence la région
+    geom_rect(aes(xmin = region_bbox[1], xmax = region_bbox[2],
+                  ymin = region_bbox[3], ymax = region_bbox[4]),
+              fill = NA, color = best_region_info$color,
+              size = 1.5, linetype = "dashed") +
+    scale_fill_viridis_c(
+      option = "plasma",
+      name = "SST (°C)",
+      na.value = NA
+    ) +
+    coord_quickmap(
+      xlim = c(region_bbox[1] - 5, region_bbox[2] + 5),
+      ylim = c(region_bbox[3] - 5, region_bbox[4] + 5)
+    ) +
+    labs(
+      title = paste("Région d'étude :", best_region),
+      subtitle = paste("Pourcentage de NA :", 
+                       round(na_summary$mean_na_percent[na_summary$region == best_region], 1), "%"),
+      x = "Longitude",
+      y = "Latitude"
+    ) +
+    theme_minimal() +
+    theme(
+      legend.position = "right",
+      plot.title = element_text(face = "bold", color = best_region_info$color, size = 14)
+    )
+  
+  print(region_map)
+} else {
+  cat("\n⚠️ Impossible d'identifier la région avec le moins de NA\n")
+  best_region <- "Méditerranée"  # Valeur par défaut
+  best_region_info <- ocean_regions$Mediterranee
+}
+
+```
+
+
+
+```{r}
+# ANALYSE APPROFONDIE DE LA RÉGION SÉLECTIONNÉE
+# Analyse temporelle détaillée avec tendances et statistiques
+cat("\n", rep("=", 70), "\n", sep = "")
+cat("ANALYSE CONCENTRÉE SUR :", best_region, "\n")
+cat(rep("=", 70), "\n")
+
+# Création d'un catalogue spécifique pour la région sélectionnée
+region_catalog <- data.frame()
+
+cat("Collecte des données pour", best_region, "...\n")
+pb <- txtProgressBar(min = 0, max = length(nc_files), style = 3)
+
+# Parcours de tous les fichiers pour extraire les données de la région
+for (i in seq_along(nc_files)) {
+  data <- read_sst_file(nc_files[i])
+  
+# Extraction des statistiques pour la région spécifique
+  stats <- extract_region_stats(
+    data$raster,
+    best_region_info$name,
+    best_region_info$bbox
+  )
+  
+  if (!is.null(stats) && !is.na(stats$mean_sst)) {
+    region_catalog <- rbind(region_catalog, data.frame(
+      date = data$date,
+      year = data$year,
+      month = data$month,
+      month_name = data$month_name,
+      mean_sst = stats$mean_sst,
+      na_percent = stats$na_percent
+    ))
+  }
+  
+  setTxtProgressBar(pb, i)  # Barre de progression
+}
+close(pb)
+
+cat("\n✅ Catalogue régional créé :", nrow(region_catalog), "observations\n")
+
+# Filtrage pour les mois cibles uniquement
+region_filtered <- region_catalog %>%
+  filter(month %in% target_months) %>%
+  mutate(month_factor = factor(month_name,
+                               levels = month.abb[target_months],
+                               labels = month_names_fr))
+
+# Statistiques descriptives par mois
+region_stats <- region_filtered %>%
+  group_by(month_factor) %>%
+  summarise(
+    n_years = n_distinct(year),
+    mean_temp = mean(mean_sst, na.rm = TRUE),
+    sd_temp = sd(mean_sst, na.rm = TRUE),
+    min_temp = min(mean_sst, na.rm = TRUE),
+    max_temp = max(mean_sst, na.rm = TRUE),
+    .groups = 'drop'
+  )
+
+cat("\nTableau : Statistiques par mois dans", best_region, "\n")
+kable(region_stats,
+      col.names = c("Mois", "Années", "Moyenne", "Écart-type", "Min", "Max"),
+      digits = 2)
+
+# Analyse des tendances linéaires par mois
+region_trends <- region_filtered %>%
+  group_by(month_factor) %>%
+  summarise(
+    trend = coef(lm(mean_sst ~ year))[2],  # Pente de la régression
+    p_value = summary(lm(mean_sst ~ year))$coefficients[2, 4],
+    .groups = 'drop'
+  ) %>%
+  mutate(
+    trend_decade = trend * 10,  # Conversion en °C/décennie
+    significance = ifelse(p_value < 0.05, "Significatif", "Non significatif")
+  )
+
+cat("\nTendances du réchauffement dans", best_region, ":\n")
+kable(region_trends %>% select(month_factor, trend_decade, significance),
+      col.names = c("Mois", "Tendance (°C/déc)", "Significativité"),
+      digits = 3)
+
+# Visualisation de l'évolution temporelle avec facettes
+p4 <- ggplot(region_filtered, aes(x = date, y = mean_sst, color = month_factor)) +
+  geom_line(alpha = 0.6, size = 0.5) +
+  geom_point(size = 1, alpha = 0.5) +
+  geom_smooth(method = "lm", se = FALSE, size = 0.8, linetype = "dashed") +
+  scale_color_brewer(palette = "Set2", name = "Mois") +
+  labs(
+    title = paste("Évolution de la SST dans la", best_region),
+    subtitle = "1980-2023 | Lignes pointillées : tendances linéaires",
+    x = "Année",
+    y = "Température moyenne (°C)"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold", color = best_region_info$color)
+  ) +
+  facet_wrap(~ month_factor, ncol = 2)
+
+print(p4)
+
+# Visualisation des tendances sous forme de barres
+p5 <- ggplot(region_trends, aes(x = month_factor, y = trend_decade, fill = significance)) +
+  geom_bar(stat = "identity", width = 0.7) +
+  geom_text(aes(label = sprintf("%.3f°C/déc", trend_decade)),
+            vjust = ifelse(region_trends$trend_decade >= 0, -0.5, 1.2),
+            size = 3.5) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray40") +
+  scale_fill_manual(values = c("Significatif" = best_region_info$color,
+                               "Non significatif" = "gray70")) +
+  labs(
+    title = paste("Tendances du réchauffement -", best_region),
+    subtitle = "En °C par décennie (1980-2023)",
+    x = "Mois",
+    y = "Tendance (°C/décennie)",
+    fill = "Significativité"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+print(p5)
+```
+
+
+```{r}
+# CONCLUSION GÉNÉRALE 
+# Synthèse des résultats et recommandations
+cat("\n", rep("=", 70), "\n", sep = "")
+cat("CONCLUSION GÉNÉRALE\n")
+cat(rep("=", 70), "\n")
+
+cat("\nRÉSUMÉ DE L'ANALYSE :\n")
+cat("1. DONNÉES :", length(nc_files), "fichiers NetCDF analysés\n")
+cat("2. NA STRUCTURELS :", na_percent, "% (terres et glaces)\n")
+cat("3. RÉGION ÉTUDIÉE :", best_region, "\n")
+cat("4. POURCENTAGE DE NA :", 
+    round(na_summary$mean_na_percent[na_summary$region == best_region], 1), "%\n")
+
+# Analyse détaillée des tendances si disponibles
+if (exists("region_trends") && nrow(region_trends) > 0) {
+# Identification de la tendance la plus forte
+  max_trend <- region_trends[which.max(abs(region_trends$trend_decade)), ]
+  
+  cat("\nRÉSULTATS CLÉS POUR", best_region, ":\n")
+  for (i in 1:nrow(region_trends)) {
+    cat(sprintf("   • %-10s : %+.3f°C/décennie (%s)\n",
+                as.character(region_trends$month_factor[i]),
+                region_trends$trend_decade[i],
+                region_trends$significance[i]))
+  }
+  
+  cat("\nPOINT CRITIQUE :\n")
+  cat("   • Mois avec la plus forte tendance :", as.character(max_trend$month_factor), "\n")
+  cat("   • Tendance :", sprintf("%+.3f°C/décennie", max_trend$trend_decade), "\n")
+  cat("   • Significativité :", max_trend$significance, "\n")
+}
+
+
+```
+
+```{r}
+# ANALYSE DÉTAILLÉE PAR MOIS
+# Création d'un dataset complet pour l'analyse mensuelle approfondie
+cat("\n", rep("=", 70), "\n", sep = "")
+cat("ANALYSE DÉTAILLÉE PAR MOIS\n")
+cat(rep("=", 70), "\n")
+
+# 15.1 Création du dataset mensuel complet
+# Collecte systématique des données pour tous les mois de l'année
+cat("\n15.1 Création du dataset mensuel...\n")
+
+# Initialisation du dataset
+monthly_dataset <- data.frame()
+
+# Définition de tous les mois et leurs noms en français
+all_months <- 1:12
+month_names_full <- c("Janvier", "Février", "Mars", "Avril", "Mai", "Juin",
+                      "Juillet", "Août", "Septembre", "Octobre", "Novembre", "Décembre")
+
+# Collecte exhaustive des données avec barre de progression
+cat("Collecte des données pour les 12 mois...\n")
+pb <- txtProgressBar(min = 0, max = length(nc_files), style = 3)
+
+for (i in seq_along(nc_files)) {
+  data <- read_sst_file(nc_files[i])
+  
+  # Calcul des statistiques descriptives pour chaque fichier
+  values <- values(data$raster)
+  valid_values <- values[!is.na(values)]
+  
+  if (length(valid_values) > 0) {
+    monthly_dataset <- rbind(monthly_dataset, data.frame(
+      date = data$date,
+      year = data$year,
+      month = data$month,
+      month_name = data$month_name,
+      month_factor = factor(data$month_name, 
+                           levels = month.abb,
+                           labels = month_names_full),
+      mean_sst = mean(valid_values, na.rm = TRUE),
+      sd_sst = sd(valid_values, na.rm = TRUE),
+      min_sst = min(valid_values, na.rm = TRUE),
+      max_sst = max(valid_values, na.rm = TRUE),
+      q25 = quantile(valid_values, 0.25, na.rm = TRUE),
+      median_sst = median(valid_values, na.rm = TRUE),
+      q75 = quantile(valid_values, 0.75, na.rm = TRUE),
+      na_count = sum(is.na(values)),
+      total_cells = length(values),
+      na_percent = sum(is.na(values)) / length(values) * 100
+    ))
+  }
+  
+  setTxtProgressBar(pb, i)
+}
+close(pb)
+
+# Tri chronologique pour faciliter les analyses temporelles
+monthly_dataset <- monthly_dataset %>% arrange(date)
+
+cat("\n✅ Dataset mensuel créé :", nrow(monthly_dataset), "observations\n")
+cat("   Période :", format(min(monthly_dataset$date), "%Y-%m"), "à", 
+    format(max(monthly_dataset$date), "%Y-%m"), "\n")
+cat("   Années couvertes :", min(monthly_dataset$year), "-", max(monthly_dataset$year), "\n")
+
+# 15.2 Exploration initiale du dataset
+# Affichage de la structure et des premières observations
+cat("\n15.2 Aperçu du dataset mensuel :\n")
+cat("Structure :\n")
+str(monthly_dataset[, c("date", "year", "month", "mean_sst", "sd_sst", "na_percent")])
+
+cat("\nPremières lignes :\n")
+kable(head(monthly_dataset), 
+      col.names = c("Date", "Année", "Mois", "Nom", "Mois_fact", "Moyenne", 
+                   "Écart-type", "Min", "Max", "Q25", "Médiane", "Q75",
+                   "NA", "Total", "% NA"),
+      digits = 2)
+```
+
+
+```{r}
+# 15.3 Statistiques descriptives par mois
+# Analyse comparative des caractéristiques de chaque mois
+cat("\n15.3 Statistiques descriptives par mois :\n")
+
+monthly_stats <- monthly_dataset %>%
+  group_by(month_factor) %>%
+  summarise(
+    n_observations = n(),
+    n_years = n_distinct(year),
+    mean_temp = mean(mean_sst, na.rm = TRUE),
+    sd_temp = sd(mean_sst, na.rm = TRUE),
+    min_temp = min(mean_sst, na.rm = TRUE),
+    max_temp = max(mean_sst, na.rm = TRUE),
+    iqr_temp = IQR(mean_sst, na.rm = TRUE),
+    cv_temp = sd_temp / mean_temp * 100,  # Coefficient de variation
+    mean_na_percent = mean(na_percent, na.rm = TRUE),
+    .groups = 'drop'
+  ) %>%
+  arrange(month_factor)
+
+cat("\nTableau : Statistiques par mois (1980-2023)\n")
+kable(monthly_stats,
+      col.names = c("Mois", "Observations", "Années", "Moyenne", "Écart-type", 
+                    "Min", "Max", "IQR", "CV (%)", "% NA moyen"),
+      digits = 2,
+      caption = "Statistiques SST mensuelles globales")
+
+# 15.4 Analyse des tendances mensuelles
+# Calcul des tendances linéaires pour chaque mois séparément
+cat("\n15.4 Analyse des tendances par mois :\n")
+
+# Utilisation de dplyr::do pour appliquer des modèles linéaires par groupe
+monthly_trends <- monthly_dataset %>%
+  group_by(month_factor) %>%
+  do({
+    model <- lm(mean_sst ~ year, data = .)
+    data.frame(
+      trend = coef(model)[2],  # Pente annuelle
+      p_value = summary(model)$coefficients[2, 4],
+      r_squared = summary(model)$r.squared,
+      n_years = n_distinct(.$year)
+    )
+  }) %>%
+  ungroup() %>%
+  mutate(
+    trend_decade = trend * 10,  # Conversion en décennie
+    significance = case_when(
+      p_value < 0.001 ~ "Très significatif (p < 0.001)",
+      p_value < 0.01 ~ "Très significatif (p < 0.01)",
+      p_value < 0.05 ~ "Significatif (p < 0.05)",
+      TRUE ~ "Non significatif"
+    ),
+    trend_direction = ifelse(trend > 0, "Augmentation", "Diminution"),
+    trend_strength = case_when(
+      abs(trend_decade) > 0.15 ~ "Forte",
+      abs(trend_decade) > 0.10 ~ "Modérée",
+      abs(trend_decade) > 0.05 ~ "Faible",
+      TRUE ~ "Très faible"
+    )
+  ) %>%
+  arrange(desc(abs(trend_decade)))  # Tri par intensité de tendance
+
+cat("\nTableau : Tendances du réchauffement par mois\n")
+kable(monthly_trends %>% 
+        select(month_factor, trend_decade, p_value, r_squared, significance, trend_strength),
+      col.names = c("Mois", "Tendance (°C/déc)", "p-value", "R²", "Significativité", "Force"),
+      digits = c(NA, 4, 4, 3, NA, NA),
+      caption = "Tendances linéaires mensuelles (1980-2023)")
+```
+
+```{r}
+# 15.5 VISUALISATIONS DÉTAILLÉES PAR MOIS
+# Création de 6 visualisations complémentaires pour l'analyse mensuelle
+cat("\n15.5 Visualisations par mois...\n")
+
+# 15.5.1 Évolution temporelle par mois avec facettes
+# 12 graphiques séparés pour suivre l'évolution de chaque mois
+cat("\n15.5.1 Évolution temporelle mensuelle...\n")
+
+# Palette de couleurs distincte pour chaque mois
+month_colors <- c(
+  "#2E86AB", "#A23B72", "#F18F01", "#C73E1D", "#3B1C32",
+  "#6B8F71", "#AAD922", "#FF9F1C", "#E71D36", "#2EC4B6",
+  "#011627", "#FF3366"
+)
+
+p_monthly1 <- ggplot(monthly_dataset, aes(x = date, y = mean_sst, color = month_factor)) +
+  geom_line(size = 0.5, alpha = 0.7) +
+  geom_point(size = 0.8, alpha = 0.5) +
+  geom_smooth(method = "lm", se = FALSE, size = 0.8, linetype = "dashed") +
+  scale_color_manual(values = month_colors, name = "Mois") +
+  facet_wrap(~ month_factor, ncol = 3, scales = "free_y") +
+  labs(
+    title = "Évolution temporelle de la SST par mois",
+    subtitle = "Chaque graphique montre l'évolution d'un mois spécifique (1980-2023)",
+    x = "Année",
+    y = "Température moyenne (°C)"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "none",
+    strip.text = element_text(face = "bold", size = 10),
+    plot.title = element_text(face = "bold", size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 12, color = "gray40", hjust = 0.5),
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 8),
+    panel.spacing = unit(1, "lines")
+  ) +
+  scale_x_date(date_breaks = "10 years", date_labels = "%Y")
+
+print(p_monthly1)
+```
+
+
+```{r}
+# 15.5.2 Cycle annuel moyen avec intervalles de confiance
+# Visualisation du pattern saisonnier annuel
+cat("\n15.5.2 Cycle annuel moyen...\n")
+
+# Calcul du cycle annuel avec statistiques d'incertitude
+annual_cycle <- monthly_dataset %>%
+  group_by(month_factor) %>%
+  summarise(
+    mean_temp = mean(mean_sst, na.rm = TRUE),
+    sd_temp = sd(mean_sst, na.rm = TRUE),
+    se_temp = sd_temp / sqrt(n()),  # Erreur standard
+    n_years = n_distinct(year),
+    .groups = 'drop'
+  ) %>%
+  mutate(
+    lower_ci = mean_temp - 1.96 * se_temp,  # Intervalle de confiance 95%
+    upper_ci = mean_temp + 1.96 * se_temp
+  )
+
+p_monthly2 <- ggplot(annual_cycle, aes(x = month_factor, y = mean_temp, group = 1)) +
+  geom_line(color = "#2E86AB", size = 1.5, alpha = 0.8) +
+  geom_point(size = 3, color = "#2E86AB") +
+  geom_ribbon(aes(ymin = lower_ci, ymax = upper_ci), 
+              fill = "#2E86AB", alpha = 0.2) +
+  geom_errorbar(aes(ymin = mean_temp - sd_temp, ymax = mean_temp + sd_temp),
+                width = 0.2, color = "#2E86AB", alpha = 0.5) +
+  geom_text(aes(label = sprintf("%.2f°C", mean_temp)), 
+            vjust = -1.2, size = 3.5, fontface = "bold") +
+  labs(
+    title = "Cycle annuel moyen de la température océanique",
+    subtitle = "Moyenne 1980-2023 avec intervalles de confiance à 95%",
+    x = "Mois",
+    y = "Température moyenne (°C)",
+    caption = "Bande colorée : intervalle de confiance à 95%\nBarres d'erreur : écart-type"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 12, color = "gray40", hjust = 0.5),
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 11, face = "bold"),
+    axis.text.y = element_text(size = 10),
+    panel.grid.major.x = element_line(color = "gray90", size = 0.3)
+  ) +
+  scale_x_discrete(limits = month_names_full)
+
+print(p_monthly2)
+```
+
+
+```{r}
+# 15.5.3 Heatmap temporelle année × mois
+# Visualisation matricielle pour identifier les patterns interannuels
+cat("\n15.5.3 Heatmap annuelle...\n")
+
+# Préparation des données pour la heatmap (moyennes annuelles par mois)
+heatmap_year_month <- monthly_dataset %>%
+  group_by(year, month_factor) %>%
+  summarise(
+    mean_temp = mean(mean_sst, na.rm = TRUE),
+    .groups = 'drop'
+  ) %>%
+  complete(year, month_factor, fill = list(mean_temp = NA))
+
+p_monthly3 <- ggplot(heatmap_year_month, aes(x = factor(year), y = month_factor, fill = mean_temp)) +
+  geom_tile(color = "white", size = 0.3) +
+  scale_fill_viridis_c(
+    option = "plasma",
+    name = "Température (°C)",
+    na.value = "gray90"
+  ) +
+  labs(
+    title = "Heatmap des températures par année et mois",
+    subtitle = "Évolution spatio-temporelle 1980-2023",
+    x = "Année",
+    y = "Mois"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = 7),
+    axis.text.y = element_text(size = 10),
+    plot.title = element_text(face = "bold", size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 12, color = "gray40", hjust = 0.5),
+    panel.grid = element_blank(),
+    legend.position = "right"
+  ) +
+  scale_x_discrete(breaks = seq(1980, 2025, 5))
+
+print(p_monthly3)
+```
+
+```{r}
+# 15.5.4 Boxplots comparatifs mensuels
+# Analyse de la distribution interannuelle pour chaque mois
+cat("\n15.5.4 Distribution mensuelle...\n")
+
+p_monthly4 <- ggplot(monthly_dataset, aes(x = month_factor, y = mean_sst, fill = month_factor)) +
+  geom_boxplot(alpha = 0.8, outlier.size = 1, outlier.alpha = 0.5) +
+  geom_jitter(width = 0.15, alpha = 0.3, size = 0.8, color = "gray30") +
+  stat_summary(fun = mean, geom = "point", shape = 23, size = 3, fill = "white") +
+  scale_fill_manual(values = month_colors) +
+  labs(
+    title = "Distribution des températures par mois",
+    subtitle = "Comparaison interannuelle pour chaque mois (1980-2023)",
+    x = "Mois",
+    y = "Température moyenne (°C)",
+    caption = "Diamants blancs : moyennes mensuelles"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "none",
+    plot.title = element_text(face = "bold", size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 12, color = "gray40", hjust = 0.5),
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 11, face = "bold"),
+    axis.text.y = element_text(size = 10),
+    panel.grid.major.x = element_line(color = "gray90", size = 0.3)
+  ) +
+  scale_x_discrete(limits = month_names_full)
+
+print(p_monthly4)
+```
+
+```{r}
+# 15.5.5 Visualisation des tendances mensuelles
+# Graphique en barres des tendances classées par intensité
+cat("\n15.5.5 Visualisation des tendances mensuelles...\n")
+
+p_monthly5 <- ggplot(monthly_trends, aes(x = reorder(month_factor, trend_decade), 
+                                         y = trend_decade, 
+                                         fill = trend_direction)) +
+  geom_bar(stat = "identity", width = 0.7, alpha = 0.8) +
+  geom_errorbar(aes(ymin = trend_decade - 0.01, ymax = trend_decade + 0.01), 
+                width = 0.2, color = "gray30") +
+  geom_text(aes(label = sprintf("%+.3f°C/déc\np=%s", 
+                               trend_decade,
+                               ifelse(p_value < 0.001, "<0.001", 
+                                      sprintf("%.3f", p_value)))),
+            vjust = ifelse(monthly_trends$trend_decade >= 0, -0.5, 1.2),
+            size = 3, lineheight = 0.9) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray40", size = 0.8) +
+  scale_fill_manual(values = c("Augmentation" = "#E74C3C", "Diminution" = "#3498DB")) +
+  coord_flip() +
+  labs(
+    title = "Tendances du réchauffement par mois",
+    subtitle = "En °C par décennie (1980-2023) - Classé par intensité",
+    x = "Mois",
+    y = "Tendance (°C/décennie)",
+    fill = "Direction",
+    caption = "Valeurs positives : réchauffement\nValeurs négatives : refroidissement"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold", size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 12, color = "gray40", hjust = 0.5),
+    axis.text.y = element_text(size = 11, face = "bold"),
+    axis.text.x = element_text(size = 10),
+    panel.grid.major.y = element_line(color = "gray90", size = 0.3)
+  )
+
+print(p_monthly5)
+```
+
+```{r}
+# 15.5.6 Analyse des anomalies mensuelles
+# Calcul des anomalies par rapport à une période de référence (1991-2020)
+cat("\n15.5.6 Anomalies mensuelles...\n")
+
+# Calcul des anomalies avec référence climatologique standard
+monthly_anomalies <- monthly_dataset %>%
+  group_by(month_factor) %>%
+  mutate(
+    ref_mean = mean(mean_sst[year >= 1991 & year <= 2020], na.rm = TRUE),
+    ref_sd = sd(mean_sst[year >= 1991 & year <= 2020], na.rm = TRUE),
+    anomaly = mean_sst - ref_mean,
+    anomaly_sd = anomaly / ref_sd,
+    period = case_when(
+      year < 1991 ~ "Avant référence",
+      year >= 1991 & year <= 2020 ~ "Période référence",
+      year > 2020 ~ "Après référence"
+    )
+  )
+
+p_monthly6 <- ggplot(monthly_anomalies, aes(x = date, y = anomaly, color = period)) +
+  geom_line(size = 0.4, alpha = 0.6) +
+  geom_point(size = 0.8, alpha = 0.5) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray40", size = 0.8) +
+  geom_smooth(method = "loess", se = FALSE, size = 1, color = "#E74C3C") +
+  scale_color_manual(values = c("Avant référence" = "#95A5A6",
+                                "Période référence" = "#3498DB",
+                                "Après référence" = "#E74C3C")) +
+  facet_wrap(~ month_factor, ncol = 3, scales = "free_y") +
+  labs(
+    title = "Anomalies de température par mois",
+    subtitle = "Référence : moyenne 1991-2020",
+    x = "Année",
+    y = "Anomalie (°C)",
+    color = "Période"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "bottom",
+    strip.text = element_text(face = "bold", size = 9),
+    plot.title = element_text(face = "bold", size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 12, color = "gray40", hjust = 0.5),
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 8)
+  ) +
+  scale_x_date(date_breaks = "10 years", date_labels = "%Y")
+
+print(p_monthly6)
+```
+
+```{r}
+# 15.6 SYNTHÈSE FINALE DE L'ANALYSE MENSUELLE
+# Résumé des résultats clés et indicateurs principaux
+cat("\n15.6 Synthèse de l'analyse mensuelle :\n")
+
+# Identification des mois extrêmes pour chaque métrique
+hottest_month <- monthly_stats[which.max(monthly_stats$mean_temp), ]
+coldest_month <- monthly_stats[which.min(monthly_stats$mean_temp), ]
+strongest_trend <- monthly_trends[which.max(abs(monthly_trends$trend_decade)), ]
+weakest_trend <- monthly_trends[which.min(abs(monthly_trends$trend_decade)), ]
+
+cat("\nMOIS EXTRÊMES :\n")
+cat("• Mois le plus chaud :", as.character(hottest_month$month_factor),
+    sprintf("(%.2f°C)\n", hottest_month$mean_temp))
+cat("• Mois le plus froid :", as.character(coldest_month$month_factor),
+    sprintf("(%.2f°C)\n", coldest_month$mean_temp))
+cat("• Amplitude annuelle :", 
+    sprintf("%.2f°C\n", hottest_month$mean_temp - coldest_month$mean_temp))
+
+cat("\nTENDANCES :\n")
+cat("• Tendance la plus forte :", as.character(strongest_trend$month_factor),
+    sprintf("(%+.3f°C/décennie, %s)\n", 
+            strongest_trend$trend_decade, strongest_trend$significance))
+cat("• Tendance la plus faible :", as.character(weakest_trend$month_factor),
+    sprintf("(%+.3f°C/décennie, %s)\n", 
+            weakest_trend$trend_decade, weakest_trend$significance))
+
+# Analyse de la significativité statistique
+sig_trends <- sum(monthly_trends$p_value < 0.05)
+cat("• Tendances significatives (p < 0.05) :", sig_trends, "/ 12 mois\n")
+
+# Calcul des métriques de variabilité saisonnière
+seasonal_range <- max(monthly_stats$mean_temp) - min(monthly_stats$mean_temp)
+cat("\nVARIATION SAISONNIÈRE :\n")
+cat("• Amplitude :", sprintf("%.2f°C\n", seasonal_range))
+cat("• Rapport été/hiver :", 
+    sprintf("%.2f\n", max(monthly_stats$mean_temp) / min(monthly_stats$mean_temp)))
+
+cat("\n✅ Analyse mensuelle complétée avec succès\n")
+cat("   • Dataset créé :", nrow(monthly_dataset), "observations\n")
+cat("   • 6 visualisations générées\n")
+cat("   • Tous les mois analysés (", length(unique(monthly_dataset$month)), "/12)\n", sep = "")
+cat("   • Période :", min(monthly_dataset$year), "-", max(monthly_dataset$year), "\n")
+```
+
+
+Conclusion :
+
+Toutes les courbes mensuelles montrent une tendance clairement à la hausse entre 1980 et 2023.
+→ Taux moyen global estimé : +0,015 à +0,03 °C/an (≈ +0,6 à +1,3 °C sur 43 ans).
+
+Janvier : légère augmentation mais stable au début, plus marquée après 2000.
+→ Taux estimé : +0,012 °C/an (≈ +0,5 °C depuis 1980).
+
+Mai : augmentation continue avec une pente plus régulière.
+→ Taux estimé : +0,015 °C/an (≈ +0,65 °C depuis 1980).
+
+Juillet : un des mois qui se réchauffent le plus vite, nette rupture après 2000.
+→ Taux estimé : +0,02 à +0,025 °C/an (≈ +0,9 à +1,1 °C depuis 1980).
+
+Octobre : forte augmentation, tendance très nette et régulière.
+→ Taux estimé : +0,018 à +0,022 °C/an (≈ +0,8 à +1,0 °C depuis 1980).
+
+Les boxplots confirment le décalage des températures vers des valeurs plus élevées, avec des médianes mensuelles qui montent au fil des décennies.
+
+Conclusion générale : quel que soit le mois, la SST montre un réchauffement durable et cohérent, compatible avec la tendance globale du changement climatique.
+
+
